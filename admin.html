@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>电视墙中控系统</title>
+    <style>
+        body { font-family: 'Microsoft YaHei', sans-serif; background: #eef2f5; margin: 0; padding: 20px; }
+        .header { text-align: center; margin-bottom: 20px; }
+        .card { background: white; padding: 20px; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); margin-bottom: 20px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        .column { background: #fff; border: 1px solid #ddd; border-radius: 10px; padding: 15px; transition: 0.3s; position: relative; }
+        button { padding: 8px 12px; border: none; border-radius: 5px; cursor: pointer; font-size: 13px; margin-left: 5px; transition: 0.2s; }
+        .btn-blue { background: #007bff; color: white; }
+        .btn-green { background: #28a745; color: white; }
+        .btn-orange { background: #fd7e14; color: white; width: 100%; margin-top: 10px; font-weight: bold; }
+        .btn-red { background: #dc3545; color: white; }
+        .btn-gray { background: #6c757d; color: white; }
+        .btn-playing { background: #155724 !important; color: #fff; font-weight: bold; border: 2px solid #fff; }
+        .rotation-on { background: #bd2130 !important; border: 2px solid #fff; }
+        .active-rotation { border: 2px solid #fd7e14; box-shadow: 0 0 10px rgba(253, 126, 20, 0.3); }
+        .file-list { margin-top: 15px; max-height: 450px; overflow-y: auto; }
+        .file-item { display: flex; align-items: center; justify-content: space-between; padding: 10px; border-bottom: 1px solid #eee; }
+        .file-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-right: 10px; font-size: 14px; }
+        .empty-tip { color: #999; font-size: 13px; text-align: center; padding: 20px 0; }
+        .progress-wrapper { width: 100%; background: #eee; border-radius: 20px; margin-top: 10px; overflow: hidden; height: 26px; position: relative; border: 1px solid #ccc; }
+        .progress-fill { width: 0%; height: 100%; background: #28a745; transition: width 0.25s linear; }
+        .progress-label { position: absolute; width: 100%; height: 100%; top: 0; left: 0; display: flex; align-items: center; justify-content: center; font-weight: bold; color: #333; font-size: 14px; pointer-events: none; z-index: 10; }
+        #playbackBar { background: #007bff; }
+        .monitor-section { margin-top: 15px; padding: 10px; background: #f8f9fa; border-radius: 10px; }
+        .rotation-info { font-size: 12px; color: #fd7e14; margin-top: 4px; min-height: 16px; }
+        .progress-hint { font-size: 12px; color: #999; min-height: 16px; }
+        .preview-box { margin-top: 15px; }
+        .preview-head { display: flex; align-items: center; justify-content: space-between; font-size: 14px; color: #555; margin-bottom: 8px; }
+        .preview-stage { position: relative; width: 100%; max-width: 480px; margin: 0 auto; aspect-ratio: 16 / 9; background: #000; border-radius: 10px; overflow: hidden; }
+        .preview-stage video, .preview-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; }
+        #previewEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #777; font-size: 13px; text-align: center; padding: 0 12px; }
+        .preview-btn { padding: 4px 8px; font-size: 12px; margin-left: 6px; }
+    </style>
+</head>
+<body>
+<div class="header">
+    <h1>📺 电视墙中控系统</h1>
+    <div class="card">
+        <span id="status" style="font-weight:bold">正在连接服务器...</span>
+        <div class="monitor-section">
+            <div style="display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 5px;">
+                <span id="currentTaskName">当前状态：待机</span>
+                <span id="playbackTime">00:00 / 00:00</span>
+            </div>
+            <div class="progress-wrapper">
+                <div id="playbackBar" class="progress-fill"></div>
+                <div id="playbackText" class="progress-label">就绪</div>
+            </div>
+            <div id="rotationInfo" class="rotation-info"></div>
+            <div id="progressHint" class="progress-hint"></div>
+        </div>
+        <div style="margin-top:15px">
+            <input type="file" id="fileInput">
+            <button class="btn-blue" onclick="uploadFile()">开始上传素材</button>
+            <button class="btn-gray" onclick="refreshLists()">刷新列表</button>
+        </div>
+        <div id="progressContainer" class="progress-wrapper" style="display:none">
+            <div id="progressBar" class="progress-fill"></div>
+            <div id="progressText" class="progress-label">0%</div>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="preview-box">
+        <div class="preview-head">
+            <span>🖥️ 当前播放预览</span>
+            <span>
+                <button class="btn-gray preview-btn" id="previewMute">🔇 静音</button>
+            </span>
+        </div>
+        <div class="preview-stage">
+            <video id="previewVideo" muted playsinline preload="metadata"></video>
+            <img id="previewImage" alt="">
+            <div id="previewEmpty">暂无播放内容</div>
+        </div>
+    </div>
+</div>
+
+<div class="grid">
+    <div class="column" id="imgCol">
+        <h3>🖼️ 图片素材 (每张 10 秒)</h3>
+        <button class="btn-orange" id="imgRotateBtn" onclick="toggleRotation('image')">🔄 开启图片循环播放</button>
+        <div id="imageList" class="file-list"></div>
+    </div>
+    <div class="column" id="vidCol">
+        <h3>🎥 视频素材 (播完自动切)</h3>
+        <button class="btn-orange" id="vidRotateBtn" onclick="toggleRotation('video')">🔄 开启视频循环播放</button>
+        <div id="videoList" class="file-list"></div>
+    </div>
+</div>
+
+<script>
+    // 轮播由服务端驱动，本页只负责下发指令和展示状态
+    var state = {
+        mode: null,          // null | 'image' | 'video'
+        position: 0,
+        total: 0,
+        currentUrl: '',
+        imageDuration: 10,
+        lastProgressAt: 0    // 最近一次收到电视端进度的时刻
+    };
+    var files = { image: [], video: [] };
+    var ws = null;
+    var reconnectDelay = 1000;
+    var imgAnimTimer = null;
+    var lastBarAt = 0;
+    var progressHintTimer = null;
+
+    /* ----------------------------- 预览窗口 ----------------------------- */
+    var previewVideo = document.getElementById('previewVideo');
+    var previewImage = document.getElementById('previewImage');
+    var previewEmpty = document.getElementById('previewEmpty');
+    var previewUrl = '';
+    var previewMuted = true;
+    previewVideo.muted = true;
+
+    function previewShowVideo(url) {
+        previewUrl = url;
+        previewEmpty.style.display = 'none';
+        previewImage.style.display = 'none';
+        previewImage.removeAttribute('src');
+        previewVideo.style.display = 'block';
+        if (previewVideo.getAttribute('src') !== url) {
+            previewVideo.src = url;
+            try { previewVideo.currentTime = 0; } catch (e) {}
+        }
+        previewVideo.muted = previewMuted;
+        previewVideo.play().catch(function () {});
+    }
+
+    function previewShowImage(url) {
+        previewUrl = url;
+        previewEmpty.style.display = 'none';
+        previewVideo.pause();
+        previewVideo.style.display = 'none';
+        if (previewVideo.getAttribute('src')) {
+            previewVideo.removeAttribute('src');
+            previewVideo.load();     // 释放视频解码器
+        }
+        previewImage.src = url;
+        previewImage.style.display = 'block';
+    }
+
+    function syncPreview(data) {
+        if (!data || !data.url) return;
+        if (data.type === 'image') previewShowImage(data.url);
+        else previewShowVideo(data.url);
+    }
+
+    // 用播放端上报的进度把预览拉回同步位置，避免预览和电视差太多
+    function syncPreviewTime(t) {
+        t = Number(t);
+        if (!isFinite(t) || t <= 0) return;
+        if (previewVideo.style.display === 'none') return;
+        if (previewVideo.readyState < 1) return;
+        if (Math.abs(previewVideo.currentTime - t) > 3) {
+            try { previewVideo.currentTime = t; } catch (e) {}
+        }
+        if (previewVideo.paused) previewVideo.play().catch(function () {});
+    }
+
+    /* ------------------- 进度显示（电视端上报 + 预览兜底） ------------------- */
+    function setProgressHint(text, color) {
+        var el = document.getElementById('progressHint');
+        el.innerText = text || '';
+        el.style.color = color || '#999';
+    }
+
+    // 电视端没上报进度时，用预览自己的播放位置兜底，保证进度条始终在走
+    previewVideo.addEventListener('timeupdate', function () {
+        if (previewVideo.style.display === 'none') return;
+        if (previewVideo.getAttribute('src') !== state.currentUrl) return;
+        if (Date.now() - state.lastProgressAt < 2500) return;  // 有真实进度就以电视端为准
+        var d = previewVideo.duration;
+        var t = previewVideo.currentTime;
+        if (!isFinite(d) || d <= 0 || !isFinite(t) || t < 0) return;
+        updateProgressBar((t / d) * 100, formatTime(t) + ' / ' + formatTime(d));
+    });
+
+    // 预览拿到元数据后，先把总时长显示出来，避免一直是 00:00
+    previewVideo.addEventListener('loadedmetadata', function () {
+        if (previewVideo.getAttribute('src') !== state.currentUrl) return;
+        var d = previewVideo.duration;
+        if (isFinite(d) && d > 0 && Date.now() - state.lastProgressAt > 2000) {
+            document.getElementById('playbackTime').innerText = '00:00 / ' + formatTime(d);
+        }
+    });
+
+    // 推一条视频后，如果 4 秒还没收到电视端进度，给出提示（方便判断是电视端没播还是网络问题）
+    function armProgressWatch() {
+        if (progressHintTimer) clearTimeout(progressHintTimer);
+        progressHintTimer = setTimeout(function () {
+            if (!state.currentUrl) return;
+            if (Date.now() - state.lastProgressAt < 3000) return;
+            setProgressHint('⚠ 未收到电视端进度上报（电视端可能未刷新页面或未在播放）', '#d9534f');
+        }, 4000);
+    }
+
+    previewVideo.addEventListener('error', function () {
+        if (!previewVideo.getAttribute('src')) return;
+        if (previewVideo.style.display === 'none') return;
+        previewEmpty.textContent = '该视频格式当前浏览器无法预览（电视墙端不受影响）';
+        previewEmpty.style.display = 'flex';
+    });
+
+    document.getElementById('previewMute').addEventListener('click', function () {
+        previewMuted = !previewMuted;
+        previewVideo.muted = previewMuted;
+        this.innerText = previewMuted ? '🔇 静音' : '🔊 有声';
+    });
+
+    // 中控切到后台时暂停预览，省 CPU 和带宽
+    document.addEventListener('visibilitychange', function () {
+        if (document.hidden) {
+            previewVideo.pause();
+        } else if (previewUrl && previewVideo.style.display !== 'none') {
+            previewVideo.play().catch(function () {});
+        }
+    });
+
+    /* ----------------------------- 连接 ----------------------------- */
+    function connect() {
+        var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+        try {
+            ws = new WebSocket(proto + location.host + '/ws');
+        } catch (e) {
+            setTimeout(connect, 3000);
+            return;
+        }
+        ws.onopen = function () {
+            reconnectDelay = 1000;
+            setStatus('✅ 系统在线', 'green');
+            send({ action: 'HELLO', role: 'admin' });
+            send({ action: 'REQUEST_STATE' });
+            refreshLists();
+        };
+        ws.onmessage = function (e) {
+            var data;
+            try { data = JSON.parse(e.data); } catch (err) { return; }
+            if (!data || typeof data !== 'object') return;
+
+            switch (data.action) {
+                case 'PING':
+                    send({ action: 'PONG' });
+                    break;
+                case 'STATE':
+                case 'ROTATION_STATE':
+                    applyRotationState(data);
+                    break;
+                case 'PROGRESS_UPDATE':
+                    onProgress(data);
+                    break;
+                case 'MEDIA_ENDED':
+                    onMediaEnded();
+                    break;
+                case 'MEDIA_ERROR':
+                    console.warn('播放端报错', data);
+                    break;
+                case 'CAST_FAILED':
+                    alert('推送失败：服务端找不到该素材，可能已被删除');
+                    break;
+                default:
+                    // 推送消息本身不带 action，靠 url 识别（兼容老播放端协议）
+                    if (data.url) applyCast(data);
+                    break;
+            }
+        };
+        ws.onclose = function () {
+            setStatus('⚠️ 连接断开，正在重连...', '#c00');
+            setTimeout(connect, reconnectDelay);
+            reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+        };
+        ws.onerror = function () { try { ws.close(); } catch (e) {} };
+    }
+
+    function send(obj) {
+        if (!ws || ws.readyState !== 1) return false;
+        try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+    }
+
+    function setStatus(text, color) {
+        var s = document.getElementById('status');
+        s.innerText = text;
+        s.style.color = color;
+    }
+
+    /* ----------------------------- 状态渲染 ----------------------------- */
+    function applyRotationState(data, resetUi) {
+        state.mode = data.mode || null;
+        state.position = data.position || 0;
+        state.total = data.total || 0;
+        state.imageDuration = data.image_duration || 10;
+        if (!state.mode) {
+            stopImgAnim();
+            document.getElementById('rotationInfo').innerText = '';
+            if (resetUi !== false) {
+                updateProgressBar(0, '00:00 / 00:00', true);
+                document.getElementById('playbackText').innerText = '待机';
+                if (progressHintTimer) clearTimeout(progressHintTimer);
+                setProgressHint('');
+            }
+        }
+        updateButtonsUI();
+    }
+
+    function applyCast(data) {
+        state.currentUrl = data.url;
+        state.position = data.position || 0;
+        state.total = data.total || 0;
+        state.lastProgressAt = 0;
+
+        var name = data.name || decodeURIComponent((data.url || '').split('/').pop() || '');
+        document.getElementById('currentTaskName').innerText =
+            '正在播放：' + name + (data.is_rotation ? ' · 轮播中' : '');
+
+        stopImgAnim();
+        setProgressHint('');
+        syncPreview(data);
+
+        if (data.type === 'image') {
+            updateProgressBar(0, '—', true);
+            startImgAnim((data.image_duration || state.imageDuration) * 1000);
+        } else {
+            // 先显示 --:--，收到电视端进度后再替换成真实时间
+            updateProgressBar(0, '--:-- / --:--', true);
+            if (progressHintTimer) clearTimeout(progressHintTimer);
+            armProgressWatch();
+        }
+        renderRotationInfo(data);
+        updateButtonsUI();
+    }
+
+    function renderRotationInfo(data) {
+        var info = document.getElementById('rotationInfo');
+        if (state.mode) {
+            var total = data.total || state.total;
+            var pos = data.position || state.position;
+            info.innerText = '轮播中：第 ' + pos + ' / ' + total + ' 条';
+        } else {
+            info.innerText = '';
+        }
+    }
+
+    function onProgress(data) {
+        // 切条瞬间可能收到上一条的残留进度，直接丢弃，否则进度条会来回跳
+        if (data.url && state.currentUrl && data.url !== state.currentUrl) return;
+        var percent = Number(data.percent);
+        if (!isFinite(percent)) return;
+        state.lastProgressAt = Date.now();
+        if (progressHintTimer) clearTimeout(progressHintTimer);
+        setProgressHint('');
+        syncPreviewTime(data.currentTime);
+        var now = Date.now();
+        if (now - lastBarAt < 200) return;   // 进度条刷新限频
+        lastBarAt = now;
+        updateProgressBar(percent,
+            formatTime(data.currentTime) + ' / ' + formatTime(data.duration));
+    }
+
+    function onMediaEnded() {
+        if (!state.mode) {
+            document.getElementById('playbackText').innerText = '播完';
+            updateProgressBar(0, '00:00 / 00:00', true);
+        }
+        // 轮播模式下服务端会马上推下一条，这里不做任何计时
+    }
+    function updateProgressBar(percent, timeStr, instant) {
+        var p = Number(percent);
+        if (!isFinite(p)) p = 0;
+        p = Math.max(0, Math.min(100, p));   // 防止 NaN / Infinity 把条挤成 0 或 100 来回闪
+        var bar = document.getElementById('playbackBar');
+        if (instant) {
+            bar.style.transition = 'none';
+            bar.style.width = p + '%';
+            void bar.offsetWidth;            // 强制重排，让下一次更新恢复动画
+            bar.style.transition = '';
+        } else {
+            bar.style.width = p + '%';
+        }
+        document.getElementById('playbackText').innerText = Math.round(p) + '%';
+        if (timeStr) document.getElementById('playbackTime').innerText = timeStr;
+    }
+
+    function formatTime(s) {
+        s = Number(s) || 0;
+        var m = Math.floor(s / 60);
+        var rs = Math.floor(s % 60);
+        return (m < 10 ? '0' : '') + m + ':' + (rs < 10 ? '0' : '') + rs;
+    }
+
+    /* 图片进度条只是展示，真正的切换由服务端计时 */
+    function startImgAnim(duration) {
+        stopImgAnim();
+        var start = Date.now();
+        imgAnimTimer = setInterval(function () {
+            var progress = ((Date.now() - start) / duration) * 100;
+            if (progress >= 100) {
+                stopImgAnim();
+                updateProgressBar(100, '—');
+            } else {
+                updateProgressBar(progress, '—');
+            }
+        }, 100);
+    }
+
+    function stopImgAnim() {
+        if (imgAnimTimer) { clearInterval(imgAnimTimer); imgAnimTimer = null; }
+    }
+
+    /* ----------------------------- 操作 ----------------------------- */
+    function toggleRotation(type) {
+        if (state.mode === type) {
+            send({ action: 'STOP_ROTATION' });
+            return;
+        }
+        if (!files[type] || files[type].length === 0) {
+            alert('没有可轮播的' + (type === 'image' ? '图片' : '视频') + '素材，请先上传');
+            return;
+        }
+        send({ action: 'START_ROTATION', type: type });
+    }
+
+    function singleCast(type, url) {
+        send({ action: 'CAST', type: type, url: url });
+    }
+
+    function updateButtonsUI() {
+        document.querySelectorAll('.cast-btn').forEach(function (btn) {
+            if (state.currentUrl && btn.dataset.url === state.currentUrl) {
+                btn.innerText = '正在播放';
+                btn.classList.add('btn-playing');
+            } else {
+                btn.innerText = '推送';
+                btn.classList.remove('btn-playing');
+            }
+        });
+
+        var imgBtn = document.getElementById('imgRotateBtn');
+        var vidBtn = document.getElementById('vidRotateBtn');
+        imgBtn.className = (state.mode === 'image') ? 'btn-orange rotation-on' : 'btn-orange';
+        vidBtn.className = (state.mode === 'video') ? 'btn-orange rotation-on' : 'btn-orange';
+        imgBtn.innerText = (state.mode === 'image') ? '⏹ 停止图片轮播' : '🔄 开启图片循环播放';
+        vidBtn.innerText = (state.mode === 'video') ? '⏹ 停止视频轮播' : '🔄 开启视频循环播放';
+
+        document.querySelectorAll('.column').forEach(function (c) { c.classList.remove('active-rotation'); });
+        if (state.mode === 'image') document.getElementById('imgCol').classList.add('active-rotation');
+        if (state.mode === 'video') document.getElementById('vidCol').classList.add('active-rotation');
+    }
+
+    /* ----------------------------- 素材列表 ----------------------------- */
+    function renderItem(item) {
+        var row = document.createElement('div');
+        row.className = 'file-item';
+
+        var name = document.createElement('div');
+        name.className = 'file-name';
+        name.title = item.name;
+        name.textContent = item.name;
+
+        var box = document.createElement('div');
+
+        var cast = document.createElement('button');
+        cast.className = 'btn-green cast-btn';
+        cast.dataset.url = item.url;
+        cast.innerText = '推送';
+        cast.addEventListener('click', function () { singleCast(item.type, item.url); });
+
+        var del = document.createElement('button');
+        del.className = 'btn-red';
+        del.innerText = '删除';
+        del.addEventListener('click', function () { deleteFile(item.name); });
+
+        box.appendChild(cast);
+        box.appendChild(del);
+        row.appendChild(name);
+        row.appendChild(box);
+        return row;
+    }
+
+    async function refreshLists() {
+        var res;
+        try {
+            res = await fetch('/files?_=' + Date.now(), { cache: 'no-store' });
+        } catch (e) {
+            return;
+        }
+        if (!res.ok) return;
+        var data = await res.json();
+
+        files = { image: [], video: [] };
+        var iList = document.getElementById('imageList');
+        var vList = document.getElementById('videoList');
+        iList.innerHTML = '';
+        vList.innerHTML = '';
+
+        (data.items || []).forEach(function (item) {
+            files[item.type].push(item);
+            (item.type === 'image' ? iList : vList).appendChild(renderItem(item));
+        });
+
+        if (files.image.length === 0) iList.innerHTML = '<div class="empty-tip">还没有图片素材</div>';
+        if (files.video.length === 0) vList.innerHTML = '<div class="empty-tip">还没有视频素材</div>';
+
+        // 服务端可能已经停了/变了，以最新状态为准（刷新列表不覆盖正在播放的显示）
+        if (data.rotation) applyRotationState(data.rotation, false);
+        updateButtonsUI();
+    }
+
+    async function deleteFile(filename) {
+        if (!confirm('确定删除素材: ' + filename + '？')) return;
+        try {
+            await fetch('/delete?filename=' + encodeURIComponent(filename), { method: 'DELETE' });
+        } catch (e) {}
+        refreshLists();
+    }
+
+    /* ----------------------------- 上传 ----------------------------- */
+    function uploadFile() {
+        var fileInput = document.getElementById('fileInput');
+        var file = fileInput.files[0];
+        if (!file) return;
+
+        var formData = new FormData();
+        formData.append('file', file);
+
+        var xhr = new XMLHttpRequest();
+        var container = document.getElementById('progressContainer');
+        var bar = document.getElementById('progressBar');
+        var text = document.getElementById('progressText');
+
+        container.style.display = 'block';
+        xhr.open('POST', '/upload', true);
+
+        xhr.upload.onprogress = function (e) {
+            if (e.lengthComputable) {
+                var per = Math.round((e.loaded / e.total) * 100);
+                bar.style.width = per + '%';
+                text.innerText = '上传中: ' + per + '%';
+            }
+        };
+        xhr.onload = function () {
+            if (xhr.status === 200) {
+                text.innerText = '✅ 上传成功！';
+                setTimeout(function () { container.style.display = 'none'; }, 2000);
+                fileInput.value = '';
+                refreshLists();
+            } else {
+                var msg = '❌ 上传失败（' + xhr.status + '）';
+                try {
+                    var j = JSON.parse(xhr.responseText);
+                    if (j && j.detail) msg = '❌ ' + j.detail;
+                } catch (e) {}
+                text.innerText = msg;
+            }
+        };
+        xhr.onerror = function () {
+            text.innerText = '❌ 上传失败：网络错误';
+        };
+        xhr.send(formData);
+    }
+
+    connect();
+    refreshLists();
+</script>
+</body>
+</html>

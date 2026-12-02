@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>电视墙播放端</title>
+    <style>
+        html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; cursor: none; }
+        .media-layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; opacity: 0; transition: opacity .4s; }
+        .media-layer.active { opacity: 1; z-index: 10; }
+        #image-layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; display: none; z-index: 20; }
+        #hud { position: fixed; left: 10px; bottom: 8px; z-index: 99; color: #888; font: 12px/1.5 Consolas, monospace; opacity: .75; }
+    </style>
+</head>
+<body>
+    <video id="v1" class="media-layer" playsinline preload="auto"></video>
+    <video id="v2" class="media-layer" playsinline preload="auto"></video>
+    <img id="image-layer" alt="">
+    <div id="hud"></div>
+
+    <script>
+    (function () {
+        'use strict';
+
+        var v1 = document.getElementById('v1');
+        var v2 = document.getElementById('v2');
+        var img = document.getElementById('image-layer');
+        var hud = document.getElementById('hud');
+        var IMAGE_RE = /\.(jpe?g|png|gif|webp|bmp|avif|svg)$/i;
+
+        var ws = null;
+        var reconnectDelay = 1000;
+        var activeVideo = v1;
+        var standbyVideo = v2;
+        var currentUrl = '';
+        var pendingUrl = '';
+        var isRotation = false;
+        var showingImage = false;
+        var castSeq = 0;
+        var castId = 0;          // 当前这一条的编号，回报结束信号时带回去
+        var pendingCastId = 0;
+        var unlockBound = false;
+
+        var lastMoveAt = Date.now();
+        var lastTime = 0;
+        var lastProgressAt = 0;
+        var stallSince = 0;
+
+        function log() {
+            var args = Array.prototype.slice.call(arguments);
+            args.unshift('[player]');
+            console.log.apply(console, args);
+        }
+
+        function send(obj) {
+            if (!ws || ws.readyState !== 1) return false;
+            // 防止服务端变慢时浏览器端发送队列无限膨胀，最后把页面拖死
+            if (ws.bufferedAmount > 2 * 1024 * 1024) return false;
+            try {
+                ws.send(JSON.stringify(obj));
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+
+        /* ------------------------- WebSocket ------------------------- */
+        function connect() {
+            var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+            try {
+                ws = new WebSocket(proto + location.host + '/ws');
+            } catch (e) {
+                setTimeout(connect, 3000);
+                return;
+            }
+
+            ws.onopen = function () {
+                reconnectDelay = 1000;
+                hud.textContent = '';
+                log('已连接');
+                send({ action: 'HELLO', role: 'player' });
+                send({ action: 'REQUEST_STATE' });
+            };
+
+            ws.onmessage = function (e) {
+                var data;
+                try { data = JSON.parse(e.data); } catch (err) { return; }
+                if (!data || typeof data !== 'object') return;
+
+                // 带 action 的是控制/状态/转发消息，不是推送。
+                // 必须在这里拦住：PROGRESS_UPDATE 和 MEDIA_ENDED 里也带 url，
+                // 不拦的话多块屏之间会互相把对方"推"一遍。
+                if (data.action) {
+                    if (data.action === 'PING') send({ action: 'PONG' });
+                    else if (data.action === 'ROTATION_STATE') isRotation = !!data.mode;
+                    return;
+                }
+                if (data.url) applyCast(data);
+            };
+
+            // 不再整页 reload：reload 会丢掉浏览器的自动播放授权，重连即可
+            ws.onclose = function () {
+                hud.textContent = '连接断开，' + Math.round(reconnectDelay / 1000) + 's 后重连…';
+                setTimeout(connect, reconnectDelay);
+                reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+            };
+            ws.onerror = function () { try { ws.close(); } catch (e) {} };
+        }
+
+        function reportError(reason) {
+            send({ action: 'MEDIA_ERROR', url: currentUrl, cast_id: castId, reason: reason });
+        }
+
+        function reportEnded(reason) {
+            if (!isRotation) return;
+            send({ action: 'MEDIA_ENDED', cast_id: castId, url: currentUrl, reason: reason || '' });
+        }
+
+        /* --------------------------- 播放 --------------------------- */
+        function applyCast(data) {
+            isRotation = !!data.is_rotation;
+            pendingCastId = typeof data.cast_id === 'number' ? data.cast_id : 0;
+            if (data.type === 'image' || IMAGE_RE.test(data.url)) {
+                showImage(data.url);
+            } else {
+                showVideo(data.url);
+            }
+        }
+
+        function showImage(url) {
+            castSeq++;
+            pendingUrl = '';
+            showingImage = true;
+            castId = pendingCastId;
+            try { activeVideo.pause(); } catch (e) {}
+            activeVideo.className = 'media-layer';
+            if (currentUrl !== url) {
+                img.src = url;
+                currentUrl = url;
+            }
+            img.style.display = 'block';
+        }
+
+        function releaseVideo(v) {
+            if (!v) return;
+            try { v.pause(); } catch (e) {}
+            try {
+                v.oncanplay = null;
+                v.onerror = null;
+                v.removeAttribute('src');
+                v.load();               // 真正释放解码器和缓冲
+            } catch (e) {}
+        }
+
+        function showVideo(url) {
+            showingImage = false;
+            img.style.display = 'none';
+
+            // 已经在播同一条（重连/重复下发）就不再重头播放
+            if (url === pendingUrl) return;
+            if (url === currentUrl && activeVideo && !activeVideo.paused && !activeVideo.ended) return;
+
+            castSeq++;
+            var seq = castSeq;
+            pendingUrl = url;
+
+            var v = standbyVideo;
+            if (!v) return;
+
+            v.oncanplay = null;
+            v.onerror = null;
+            v.muted = false;
+            v.loop = !isRotation;      // 轮播靠 ended 切下一条，绝不能循环
+            v.preload = 'auto';
+            try {
+                v.src = url;
+                v.load();
+            } catch (e) {
+                log('设置视频源失败', e);
+                reportError('src_error');
+                return;
+            }
+
+            var startedAt = Date.now();
+            var settled = false;
+            var poll = null;
+
+            function settle() {
+                if (settled) return false;
+                settled = true;
+                if (poll) clearInterval(poll);
+                v.oncanplay = null;
+                v.onerror = null;
+                return true;
+            }
+
+            function ready() {
+                if (!settle()) return;
+                startPlayback(v, seq);
+            }
+
+            v.oncanplay = ready;
+            v.onerror = function () {
+                if (!settle()) return;
+                log('视频加载失败', url);
+                reportError('load_error');
+                if (isRotation) setTimeout(function () { send({ action: 'MEDIA_ENDED', cast_id: castId, url: url }); }, 1000);
+            };
+
+            // 个别编码/网络状态下 canplay 不触发，用 readyState 兜底
+            poll = setInterval(function () {
+                if (settled) { clearInterval(poll); return; }
+                if (v.readyState >= 2) { ready(); return; }
+                if (Date.now() - startedAt > 20000) {
+                    if (!settle()) return;
+                    log('视频加载超时', url);
+                    reportError('load_timeout');
+                    if (isRotation) send({ action: 'MEDIA_ENDED', cast_id: castId, url: url });
+                }
+            }, 250);
+        }
+
+        function startPlayback(v, seq) {
+            var p;
+            try {
+                p = v.play();
+            } catch (e) {
+                p = Promise.reject(e);
+            }
+            Promise.resolve(p).then(function () {
+                swapTo(v, seq);
+            }).catch(function (err) {
+                // 浏览器自动播放策略拦截：先静音重试（静音一定允许播放）
+                log('自动播放被拦截(' + (err && err.name) + ')，静音重试');
+                v.muted = true;
+                var retry;
+                try { retry = v.play(); } catch (e) { retry = Promise.reject(e); }
+                Promise.resolve(retry).then(function () {
+                    swapTo(v, seq);
+                    hud.textContent = '已静音播放（浏览器拦截了带声音的自动播放）';
+                }).catch(function () {
+                    // 仍然不行：等一次点击/按键解锁，同时持续重试，绝不干等
+                    hud.textContent = '等待一次点击/按键以开始播放';
+                    bindUnlock();
+                    waitPlayable(v, seq);
+                });
+            });
+        }
+
+        function waitPlayable(v, seq) {
+            var timer = setInterval(function () {
+                if (seq !== castSeq) { clearInterval(timer); return; }
+                if (!v.paused) { clearInterval(timer); return; }
+                try {
+                    v.play().then(function () {
+                        clearInterval(timer);
+                        swapTo(v, seq);
+                    }).catch(function () {});
+                } catch (e) { clearInterval(timer); }
+            }, 1000);
+        }
+
+        function bindUnlock() {
+            if (unlockBound) return;
+            unlockBound = true;
+            var handler = function () {
+                unlockBound = false;
+                document.removeEventListener('click', handler, true);
+                document.removeEventListener('keydown', handler, true);
+                document.removeEventListener('touchstart', handler, true);
+                try {
+                    if (standbyVideo && standbyVideo !== activeVideo && standbyVideo.getAttribute('src')) {
+                        startPlayback(standbyVideo, castSeq);
+                    } else if (activeVideo) {
+                        activeVideo.play().catch(function () {});
+                    }
+                } catch (e) {}
+            };
+            document.addEventListener('click', handler, true);
+            document.addEventListener('keydown', handler, true);
+            document.addEventListener('touchstart', handler, true);
+        }
+
+        function swapTo(v, seq) {
+            if (seq !== castSeq) return;   // 期间又来了新的一条，放弃这次切换
+            var old = activeVideo;
+            if (v !== old) {
+                old.className = 'media-layer';
+                v.className = 'media-layer active';
+                activeVideo = v;
+                standbyVideo = old;
+            } else {
+                v.className = 'media-layer active';
+            }
+            currentUrl = pendingUrl || v.getAttribute('src') || '';
+            pendingUrl = '';
+            castId = pendingCastId;
+            hud.textContent = '';
+            lastMoveAt = Date.now();
+            lastTime = 0;
+            stallSince = 0;
+
+            // 释放另一路视频，避免长时间运行后解码器/内存越积越多
+            setTimeout(function () {
+                if (seq !== castSeq) return;
+                if (standbyVideo && standbyVideo !== activeVideo) releaseVideo(standbyVideo);
+            }, 600);
+        }
+
+        function onEnded(e) {
+            if (e.target !== activeVideo) return;
+            lastMoveAt = Date.now();
+            log('播放结束，请求下一条');
+            reportEnded('ended');
+        }
+        v1.addEventListener('ended', onEnded);
+        v2.addEventListener('ended', onEnded);
+
+        /* --------------------------- 守护 --------------------------- */
+        // 画面停滞 15 秒重试一次，45 秒还不动就上报并申请切下一条
+        setInterval(function () {
+            if (showingImage) return;
+            var v = activeVideo;
+            if (!v || !v.getAttribute('src')) return;
+            var now = Date.now();
+
+            if (v.ended) { lastMoveAt = now; return; }
+
+            if (v.paused) {
+                if (now - lastMoveAt > 8000 && v.readyState >= 2) {
+                    log('画面处于暂停，尝试续播');
+                    lastMoveAt = now;
+                    v.play().catch(function () {});
+                }
+                return;
+            }
+
+            if (Math.abs(v.currentTime - lastTime) > 0.05) {
+                lastTime = v.currentTime;
+                lastMoveAt = now;
+                stallSince = 0;
+                return;
+            }
+            if (!stallSince) stallSince = now;
+            if (now - stallSince > 15000) {
+                log('播放停滞，尝试恢复');
+                try { v.play().catch(function () {}); } catch (e) {}
+                stallSince = now;
+                if (now - lastMoveAt > 45000) {
+                    log('该条已卡死 45 秒，通知服务端切下一条');
+                    reportError('stall');
+                    reportEnded('stall');
+                    lastMoveAt = now;
+                    stallSince = 0;
+                }
+            }
+        }, 3000);
+
+        // 进度回传（供中控显示和预览同步）
+        setInterval(function () {
+            if (showingImage) return;
+            var v = activeVideo;
+            if (!v || v.paused || v.ended) return;
+            var d = v.duration;
+            var t = v.currentTime;
+            if (!isFinite(d) || d <= 0 || !isFinite(t) || t < 0) return;
+            var now = Date.now();
+            if (now - lastProgressAt < 900) return;
+            lastProgressAt = now;
+            send({
+                action: 'PROGRESS_UPDATE',
+                url: currentUrl,
+                cast_id: castId,
+                currentTime: t,
+                duration: d,
+                percent: Math.max(0, Math.min(100, (t / d) * 100))
+            });
+        }, 1000);
+
+        img.onerror = function () {
+            reportError('image_error');
+        };
+
+        /* --------------------------- 全屏 --------------------------- */
+        function goFullscreen() {
+            if (document.fullscreenElement || document.webkitFullscreenElement) return;
+            var el = document.documentElement;
+            var req = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
+            if (!req) return;
+            try {
+                var p = req.call(el);
+                if (p && p.catch) p.catch(function () {});
+            } catch (e) {}
+        }
+
+        // 打开就尝试全屏：用 --start-fullscreen / --kiosk 启动时本来就已经全屏，
+        // 普通窗口下浏览器要求用户手势，所以第一次点击/按键时再补一次
+        setTimeout(goFullscreen, 300);
+        ['click', 'keydown', 'touchstart', 'pointerdown'].forEach(function (evt) {
+            document.addEventListener(evt, goFullscreen, { once: true, capture: true });
+        });
+        document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+        connect();
+    })();
+    </script>
+</body>
+</html>
